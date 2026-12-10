@@ -1,0 +1,15 @@
+# Firebird 3.0 (stessa versione del server) per provare la migrazione su una copia del database
+# avvio: docker compose up -d   -   fermo: docker compose down
+services:
+  firebird:
+    image: firebirdsql/firebird:3.0.14
+    container_name: card-firebird
+    restart: unless-stopped
+    environment:
+      FIREBIRD_ROOT_PASSWORD: ${FIREBIRD_ROOT_PASSWORD}
+      TZ: Europe/Rome
+    ports:
+      - "3051:3050"   # 3051 sul PC: la 3050 e' del Firebird installato su Windows
+    volumes:
+      - ./dati:/var/lib/firebird/data
+      - ./backup:/backup

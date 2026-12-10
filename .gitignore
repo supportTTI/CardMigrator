@@ -1,0 +1,24 @@
+# Build .NET
+bin/
+obj/
+publish/
+*.user
+*.suo
+*.rsuser
+
+# Visual Studio / IDE
+.vs/
+.vscode/
+.idea/
+
+# Output del migrator: backup di CardDat.Dati, report e contatori (contengono dati dei clienti)
+*.csv
+
+# Docker: dati, backup e password locali (vedi anche docker/.gitignore)
+docker/dati/
+docker/backup/
+docker/.env
+
+# Varie
+*.log
+Thumbs.db

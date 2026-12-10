@@ -1,0 +1,6 @@
+# copie del database con i dati dei clienti: mai in git
+dati/
+backup/
+.env
+# report e backup del migrator lanciato da qui
+*.csv

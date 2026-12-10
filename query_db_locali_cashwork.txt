@@ -1,0 +1,40 @@
+-- Query SQL CE per i db locali di cashwork (Cashwork.sdf): modifiche legate alle card
+-- Confronto tra E:\CashWork\Cashwork.sdf (nuovo) e E:\CashWork\Modelli\Cashwork.sdf (vecchio modello)
+-- Eseguire ogni istruzione solo dove la colonna/tabella non esiste gia'.
+
+-- == Gia' presenti in UpdateNew\Resources\AggiornaDB.txt (utili se il db non e' stato aggiornato)
+
+-- 10003
+ALTER TABLE Clienti ADD COLUMN IdProvenienza INT NOT NULL DEFAULT 1
+ALTER TABLE Clienti ADD COLUMN IdClienteEsterno INT
+
+-- 10004
+ALTER TABLE Profili ADD COLUMN P_RettificaCard BIT NOT NULL DEFAULT 0
+
+-- 10006
+ALTER TABLE Card ADD COLUMN ValoreBuono DECIMAL(10,2) NOT NULL DEFAULT 0
+
+-- 10007
+ALTER TABLE Card ALTER COLUMN Buono NVARCHAR(100)
+
+-- 10008
+CREATE TABLE CardSoglie (Id INT IDENTITY(1,1) NOT NULL PRIMARY KEY, IdCard INT NOT NULL, Soglia FLOAT NOT NULL DEFAULT 0, Buono NVARCHAR(100))
+ALTER TABLE Card ADD COLUMN SoglieIncrementali BIT NOT NULL DEFAULT 1
+
+-- 10009
+ALTER TABLE Card ADD COLUMN IsPredefinito BIT NOT NULL DEFAULT 0
+ALTER TABLE Card ADD COLUMN Modello NVARCHAR(50)
+
+-- Card_ScontiTipologia (GestScript.cs, CreateTabScontiCardTip)
+CREATE TABLE Card_ScontiTipologia (Id INT IDENTITY(1,1) PRIMARY KEY, IdTipologia INT NOT NULL, IdCard INT NOT NULL, Abilitato BIT DEFAULT 1, IsPercentuale BIT NOT NULL, Valore DECIMAL(10,2) NOT NULL DEFAULT 0)
+CREATE INDEX idx_card_scontitipologia ON Card_ScontiTipologia (IdTipologia, IdCard, Abilitato)
+
+-- == Create dall'app a runtime (RegistroCardOnline.vb, TabelleCardOnline.Assicura), non in AggiornaDB.txt
+
+CREATE TABLE ClientiOnline (IdCliente INT NOT NULL PRIMARY KEY, IdAnagOnline INT, IdClienteCloud INT, CodEsercenteCloud NVARCHAR(20))
+CREATE TABLE CodaCardRegistro (Codice NVARCHAR(80) NOT NULL, Terminale NVARCHAR(60) NOT NULL, Pendenti INT, UltimaModifica DATETIME, PRIMARY KEY (Codice, Terminale))
+CREATE TABLE StatoCardOnline (Codice NVARCHAR(80) NOT NULL PRIMARY KEY, Bloccata BIT, DataAgg DATETIME)
+
+-- == Non presenti ne' in AggiornaDB.txt ne' nei sorgenti (differenza rilevata solo nel confronto dei db)
+
+ALTER TABLE Clienti ALTER COLUMN Rag_Soc_2 NVARCHAR(100)
