@@ -8,6 +8,12 @@ class PassoSchema
     public string Nome;
     public Func<FbConnection, FbTransaction, bool> Presente;
     public string[] Ddl;
+    /// <summary>al posto di Ddl quando i comandi dipendono dal database (nomi dei vincoli generati da Firebird)</summary>
+    public Func<FbConnection, FbTransaction, string[]> Comandi;
+    /// <summary>motivo per cui i dati attuali impediscono il passo (null = si puo' eseguire): il passo si salta e si segnala</summary>
+    public Func<FbConnection, FbTransaction, string> Blocco;
+    /// <summary>versione massima di VERDB finche' il passo resta saltato</summary>
+    public int VersioneSeBloccato = Schema.VersioneDb;
 }
 
 static class Schema
@@ -234,12 +240,12 @@ static class Schema
             }
         });
 
-        // ID prenotazione PMS (5Stelle), v280
+        // ID prenotazione PMS (5Stelle), v280: wsCard legge e scrive RESERVATION_ID (aggiornamento.sql scrive ReservationId)
         passi.Add(new PassoSchema
         {
-            Nome = "colonna CARDDAT.RESERVATIONID",
-            Presente = (cn, tx) => Schema.Colonna(cn, tx, "CARDDAT", "RESERVATIONID"),
-            Ddl = new[] { "ALTER TABLE CARDDAT ADD RESERVATIONID VARCHAR(100)" }
+            Nome = "colonna CARDDAT.RESERVATION_ID",
+            Presente = (cn, tx) => Schema.Colonna(cn, tx, "CARDDAT", "RESERVATION_ID"),
+            Ddl = new[] { "ALTER TABLE CARDDAT ADD RESERVATION_ID VARCHAR(100)" }
         });
         passi.Add(new PassoSchema
         {
@@ -296,22 +302,136 @@ static class Schema
             }
         });
 
+        // richieste di pagamento con card dall'app (richiestePagamentoCard.sql)
+        passi.Add(new PassoSchema
+        {
+            Nome = "tabella RICHIESTAPAGAMENTOCARD (pagamento con QR dall'app)",
+            Presente = (cn, tx) => Tabella(cn, tx, "RICHIESTAPAGAMENTOCARD"),
+            Ddl = new[]
+            {
+                "CREATE TABLE RichiestaPagamentoCard (" +
+                "IdRichiesta VARCHAR(32) NOT NULL, IdEse INT NOT NULL, IdCir INT, Importo FLOAT NOT NULL, " +
+                "IdDocumento VARCHAR(50) CHARACTER SET UTF8, Stato INT DEFAULT 0 NOT NULL, Letta INT DEFAULT 0 NOT NULL, " +
+                "IdCard INT, SaldoResiduo FLOAT, Motivo VARCHAR(200) CHARACTER SET UTF8, " +
+                "DataIns TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL, DataScadenza TIMESTAMP NOT NULL, " +
+                "PRIMARY KEY (IdRichiesta), " +
+                "FOREIGN KEY (IdEse) REFERENCES EserDat (IdEse), " +
+                "FOREIGN KEY (IdCir) REFERENCES CircDat (IdCir))",
+                "CREATE INDEX IDX_RICHPAGCARD_ESE_STATO ON RichiestaPagamentoCard (IdEse, Stato)",
+            }
+        });
+
+        // IVA della riga di movimento: wsCard la scrive e la legge (in schemaTest.sql, non in aggiornamento.sql)
+        passi.Add(new PassoSchema
+        {
+            Nome = "colonna CARDMOVRIGDAT.ARTICOLOIVA",
+            Presente = (cn, tx) => Schema.Colonna(cn, tx, "CARDMOVRIGDAT", "ARTICOLOIVA"),
+            Ddl = new[] { "ALTER TABLE CARDMOVRIGDAT ADD ARTICOLOIVA FLOAT" }
+        });
+
+        // ricerca delle card per codice (v230)
+        passi.Add(new PassoSchema
+        {
+            Nome = "indice IX_CARDDAT_CODCAN",
+            Presente = (cn, tx) => Indice(cn, tx, "IX_CARDDAT_CODCAN"),
+            Ddl = new[] { "CREATE INDEX IX_CARDDAT_CODCAN ON CARDDAT (CODICE, CANCELLATA)" }
+        });
+
+        // clienti e card legati all'esercente e al circuito (v390). IdCir resta NULL: il riempimento dei dati
+        // esistenti in aggiornamento.sql e' facoltativo e non viene eseguito
+        foreach (var tabella in new[] { "ANAGDAT", "CARDDAT" })
+        {
+            var tab = tabella;
+            passi.Add(new PassoSchema
+            {
+                Nome = $"colonna {tab}.IDCIR",
+                Presente = (cn, tx) => Schema.Colonna(cn, tx, tab, "IDCIR"),
+                Ddl = new[] { $"ALTER TABLE {tab} ADD IDCIR INTEGER" }
+            });
+        }
+        foreach (var (tabella, vincolo) in new[]
+        {
+            ("ANAGDAT", "FK_ANAGDAT_ESERCIRC"), ("CARDDAT", "FK_CARDDAT_ESERCIRC"), ("CARDCONTDAT", "FK_CARDCONTDAT_ESERCIRC")
+        })
+        {
+            var (tab, fk) = (tabella, vincolo);
+            passi.Add(new PassoSchema
+            {
+                Nome = $"vincolo {fk} ({tab} -> ESERCIRCDAT)",
+                Presente = (cn, tx) => Vincolo(cn, tx, fk),
+                Ddl = new[] { $"ALTER TABLE {tab} ADD CONSTRAINT {fk} FOREIGN KEY (IDESE, IDCIR) REFERENCES ESERCIRCDAT (IDESE, IDCIR)" },
+                Blocco = (cn, tx) =>
+                {
+                    var fuori = CoppieFuoriCircuito(cn, tx, tab);
+                    return fuori.Count == 0 ? null : $"righe di {tab} con un circuito a cui l'esercente non appartiene (EserCircDat): " +
+                        string.Join(", ", fuori.Take(20).Select(f => $"IdEse {f.IdEse}/IdCir {f.IdCir} ({f.Righe} righe)")) +
+                        (fuori.Count > 20 ? $" e altre {fuori.Count - 20} coppie" : "");
+                },
+                VersioneSeBloccato = 380
+            });
+        }
+        passi.Add(new PassoSchema
+        {
+            Nome = "indice IDX_CARDDAT_ESE_CIR_COD",
+            Presente = (cn, tx) => Indice(cn, tx, "IDX_CARDDAT_ESE_CIR_COD"),
+            Ddl = new[] { "CREATE INDEX IDX_CARDDAT_ESE_CIR_COD ON CARDDAT (IDESE, IDCIR, CODICE, CANCELLATA)" }
+        });
+
+        // anagrafiche separate per esercente (v400): codice fiscale e partita iva unici tra i clienti non cancellati
+        // dello stesso esercente. I nuovi indici nascono prima di togliere i vincoli globali
+        foreach (var (colonna, indice) in IndiciAnagrafica)
+        {
+            var (col, ix) = (colonna, indice);
+            passi.Add(new PassoSchema
+            {
+                Nome = $"indice univoco {ix} ({col} per esercente)",
+                Presente = (cn, tx) => Indice(cn, tx, ix),
+                Ddl = new[]
+                {
+                    $"CREATE UNIQUE INDEX {ix} ON ANAGDAT COMPUTED BY (CASE WHEN CANCELLATA = 0 AND {col} <> '' THEN IDESE || '|' || UPPER({col}) END)"
+                },
+                Blocco = (cn, tx) =>
+                {
+                    int doppi = Doppioni(cn, tx, col).Count;
+                    return doppi == 0 ? null : $"{doppi} anagrafiche attive hanno lo stesso {col} di un'altra dello stesso esercente";
+                },
+                VersioneSeBloccato = 390
+            });
+        }
+        // i nomi dei vincoli li genera Firebird e cambiano da un database all'altro (INTEG_171/172 sono di CARD_TEST)
+        foreach (var (colonna, _) in IndiciAnagrafica)
+        {
+            var col = colonna;
+            passi.Add(new PassoSchema
+            {
+                Nome = $"rimozione del vincolo UNIQUE globale su ANAGDAT.{col}",
+                Presente = (cn, tx) => VincoliUnici(cn, tx, "ANAGDAT", col).Count == 0,
+                Comandi = (cn, tx) => VincoliUnici(cn, tx, "ANAGDAT", col)
+                    .Select(v => $"ALTER TABLE ANAGDAT DROP CONSTRAINT \"{v}\"").ToArray()
+            });
+        }
+
         return passi;
     }
 
-    public const int VersioneDb = 380;
+    public const int VersioneDb = 400;
+
+    static readonly (string Colonna, string Indice)[] IndiciAnagrafica =
+    {
+        ("CODFISCALE", "UQ_ANAGDAT_ESE_CF"), ("PIVA", "UQ_ANAGDAT_ESE_PIVA")
+    };
 
     /// <summary>VERDB corrente (0 se la tabella o la riga mancano)</summary>
     public static int Versione(FbConnection cn, FbTransaction tx) =>
         Tabella(cn, tx, "VERDB") ? Conta(cn, tx, "SELECT COALESCE(MAX(VERDB), 0) FROM VERDB") : 0;
 
-    /// <summary>porta VERDB a VersioneDb (mai all'indietro); da chiamare solo con lo schema completo</summary>
-    public static void ImpostaVersione(FbConnection cn)
+    /// <summary>porta VERDB alla versione indicata (mai all'indietro); da chiamare solo con lo schema completo fino a quella</summary>
+    public static void ImpostaVersione(FbConnection cn, int versione)
     {
         using var tx = cn.BeginTransaction();
         using (var cmd = new FbCommand("UPDATE VERDB SET VERDB = @v WHERE VERDB < @v", cn, tx))
         {
-            cmd.Parameters.AddWithValue("@v", VersioneDb);
+            cmd.Parameters.AddWithValue("@v", versione);
             cmd.ExecuteNonQuery();
         }
         tx.Commit();
@@ -321,7 +441,7 @@ static class Schema
     public static void Esegui(FbConnection cn, PassoSchema passo)
     {
         using var tx = cn.BeginTransaction();
-        foreach (var ddl in passo.Ddl)
+        foreach (var ddl in passo.Comandi?.Invoke(cn, tx) ?? passo.Ddl)
         {
             using var cmd = new FbCommand(ddl, cn, tx);
             cmd.ExecuteNonQuery();
@@ -329,4 +449,106 @@ static class Schema
         tx.Commit();
     }
     #endregion Passi
+
+    #region Controlli sui dati dello schema
+    /// <summary>vincoli UNIQUE di una sola colonna (quelli composti non contano)</summary>
+    public static List<string> VincoliUnici(FbConnection cn, FbTransaction tx, string tabella, string colonna) =>
+        Nomi(cn, tx,
+            "SELECT TRIM(rc.RDB$CONSTRAINT_NAME) FROM RDB$RELATION_CONSTRAINTS rc " +
+            "JOIN RDB$INDEX_SEGMENTS s ON s.RDB$INDEX_NAME = rc.RDB$INDEX_NAME " +
+            "WHERE rc.RDB$RELATION_NAME = @t AND rc.RDB$CONSTRAINT_TYPE = 'UNIQUE' AND s.RDB$FIELD_NAME = @c " +
+            "AND (SELECT COUNT(*) FROM RDB$INDEX_SEGMENTS x WHERE x.RDB$INDEX_NAME = rc.RDB$INDEX_NAME) = 1", tabella, colonna);
+
+    /// <summary>indici univoci di una sola colonna creati a mano (non da un vincolo): il migrator li segnala e non li tocca</summary>
+    static List<string> IndiciUniciManuali(FbConnection cn, FbTransaction tx, string tabella, string colonna) =>
+        Nomi(cn, tx,
+            "SELECT TRIM(i.RDB$INDEX_NAME) FROM RDB$INDICES i JOIN RDB$INDEX_SEGMENTS s ON s.RDB$INDEX_NAME = i.RDB$INDEX_NAME " +
+            "WHERE i.RDB$RELATION_NAME = @t AND s.RDB$FIELD_NAME = @c AND i.RDB$UNIQUE_FLAG = 1 AND i.RDB$SEGMENT_COUNT = 1 " +
+            "AND COALESCE(i.RDB$INDEX_INACTIVE, 0) = 0 " +
+            "AND NOT EXISTS (SELECT 1 FROM RDB$RELATION_CONSTRAINTS rc WHERE rc.RDB$INDEX_NAME = i.RDB$INDEX_NAME)", tabella, colonna);
+
+    static List<string> Nomi(FbConnection cn, FbTransaction tx, string sql, string tabella, string colonna)
+    {
+        var nomi = new List<string>();
+        using var cmd = new FbCommand(sql, cn, tx);
+        cmd.Parameters.AddWithValue("@t", tabella);
+        cmd.Parameters.AddWithValue("@c", colonna);
+        using var dr = cmd.ExecuteReader();
+        while (dr.Read()) nomi.Add(dr.GetString(0));
+        return nomi;
+    }
+
+    /// <summary>coppie (IdEse, IdCir) della tabella che non esistono in EserCircDat: impediscono la chiave esterna</summary>
+    static List<(int IdEse, int IdCir, int Righe)> CoppieFuoriCircuito(FbConnection cn, FbTransaction tx, string tabella)
+    {
+        var lista = new List<(int, int, int)>();
+        // colonna non ancora creata: nasce tutta NULL, nessuna riga puo' violare la chiave
+        if (!Colonna(cn, tx, tabella, "IDCIR")) return lista;
+        using var cmd = new FbCommand(
+            $"SELECT t.IdEse, t.IdCir, COUNT(*) FROM {tabella} t WHERE t.IdEse IS NOT NULL AND t.IdCir IS NOT NULL " +
+            "AND NOT EXISTS (SELECT 1 FROM EserCircDat e WHERE e.IdEse = t.IdEse AND e.IdCir = t.IdCir) GROUP BY t.IdEse, t.IdCir ORDER BY 1, 2",
+            cn, tx);
+        using var dr = cmd.ExecuteReader();
+        while (dr.Read()) lista.Add((dr.GetInt32(0), dr.GetInt32(1), Convert.ToInt32(dr.GetValue(2))));
+        return lista;
+    }
+
+    public record Doppione(string Campo, int IdEse, int IdAna, string Valore, string Nome, string Cognome);
+
+    /// <summary>anagrafiche attive con lo stesso codice fiscale o partita iva (maiuscole ignorate) nello stesso esercente</summary>
+    static List<Doppione> Doppioni(FbConnection cn, FbTransaction tx, string colonna)
+    {
+        var lista = new List<Doppione>();
+        using var cmd = new FbCommand(
+            $"SELECT a.IdEse, a.IdAna, a.{colonna}, a.Nome, a.Cognome FROM AnagDat a " +
+            $"JOIN (SELECT IdEse, UPPER({colonna}) AS Chiave FROM AnagDat WHERE Cancellata = 0 AND {colonna} <> '' " +
+            $"GROUP BY IdEse, UPPER({colonna}) HAVING COUNT(*) > 1) d ON d.IdEse = a.IdEse AND d.Chiave = UPPER(a.{colonna}) " +
+            $"WHERE a.Cancellata = 0 ORDER BY a.IdEse, UPPER(a.{colonna}), a.IdAna", cn, tx);
+        using var dr = cmd.ExecuteReader();
+        while (dr.Read())
+            lista.Add(new Doppione(colonna, dr.GetInt32(0), dr.GetInt32(1), dr.GetString(2), dr.GetString(3), dr.GetString(4)));
+        return lista;
+    }
+
+    /// <summary>doppioni che bloccano gli indici UQ_ANAGDAT_ESE_* non ancora creati</summary>
+    public static List<Doppione> DoppioniAnagrafica(FbConnection cn, FbTransaction tx) =>
+        IndiciAnagrafica.Where(i => !Indice(cn, tx, i.Indice)).SelectMany(i => Doppioni(cn, tx, i.Colonna)).ToList();
+
+    /// <summary>
+    /// colonne e tabelle precedenti alla v280 che il migrator da' per esistenti: se mancano il database e' troppo vecchio
+    /// </summary>
+    public static List<string> Prerequisiti(FbConnection cn, FbTransaction tx)
+    {
+        var mancanti = new[] { "ANAGDAT", "CARDDAT", "CARDCONTDAT", "CARDMOVDAT", "CARDMOVRIGDAT", "ESERDAT", "CIRCDAT", "ESERCIRCDAT" }
+            .Where(t => !Tabella(cn, tx, t)).Select(t => $"tabella {t}").ToList();
+        mancanti.AddRange(new[]
+        {
+            "ESERDAT.PRECOD", "CARDDAT.IDCARDMASTER", "CARDDAT.RIFERIMENTO", "CARDDAT.NOTE", "CARDCONTDAT.LIMITE", "CARDCONTDAT.DATI",
+            "CARDMOVDAT.AGGIORNACONTATORE", "CARDMOVDAT.IDCARDSLAVE", "CARDMOVDAT.NOTE", "CARDMOVDAT.RICARICA"
+        }.Where(c => !Colonna(cn, tx, c.Split('.')[0], c.Split('.')[1])).Select(c => $"colonna {c}"));
+        return mancanti;
+    }
+
+    /// <summary>situazioni da guardare a mano, che non fermano la migrazione</summary>
+    public static List<string> Avvisi(FbConnection cn, FbTransaction tx)
+    {
+        var avvisi = new List<string>();
+        foreach (var (colonna, _) in IndiciAnagrafica)
+            foreach (var indice in IndiciUniciManuali(cn, tx, "ANAGDAT", colonna))
+                avvisi.Add($"l'indice univoco {indice} su ANAGDAT.{colonna} non e' un vincolo e resta: impedisce lo stesso {colonna} su esercenti diversi");
+        if (Colonna(cn, tx, "CARDDAT", "RESERVATIONID"))
+        {
+            int n = Conta(cn, tx, "SELECT COUNT(*) FROM CardDat WHERE ReservationId IS NOT NULL");
+            if (n > 0) avvisi.Add($"{n} card hanno un valore in CARDDAT.RESERVATIONID, che wsCard non legge (usa RESERVATION_ID)");
+        }
+        foreach (var (tabella, cosa) in new[] { ("CARDDAT", "card"), ("ANAGDAT", "clienti") })
+        {
+            string senza = Colonna(cn, tx, tabella, "IDCIR") ? "t.IdCir IS NULL AND " : "";
+            int n = Conta(cn, tx, $"SELECT COUNT(*) FROM {tabella} t WHERE {senza}t.Cancellata = 0 " +
+                "AND EXISTS (SELECT 1 FROM EserCircDat e WHERE e.IdEse = t.IdEse)");
+            if (n > 0) avvisi.Add($"{n} {cosa} di esercenti in un circuito sono senza IdCir (riempimento facoltativo di aggiornamento.sql v390, non eseguito)");
+        }
+        return avvisi;
+    }
+    #endregion Controlli sui dati dello schema
 }

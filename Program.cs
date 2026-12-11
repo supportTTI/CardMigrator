@@ -6,7 +6,7 @@ using FirebirdSql.Data.FirebirdClient;
 //   CardDettaglioMigrator --conn "DataSource=...;Database=...;user=...;password=..."          (prova: non scrive)
 //   CardDettaglioMigrator --conn "..." --apply [--converti-gift] [--solo-schema]              (scrive)
 // opzioni:
-//   --apply            crea lo schema mancante (fino a v380 di aggiornamento.sql, VERDB compreso), salva un backup di CardDat.Dati e converte; senza, e' solo una prova
+//   --apply            crea lo schema mancante (fino a v400 di aggiornamento.sql, VERDB compreso), salva un backup di CardDat.Dati e converte; senza, e' solo una prova
 //   --solo-schema      con --apply: si ferma dopo lo schema (nessuna conversione)
 //   --converti-gift    converte in card Celiaci (ex gift card) le card con Dati = "GIFT" (altrimenti restano scartate e riportate)
 //   --accetta-perdite  prosegue anche se la conversione perde dati (oggi nessun campo viene perso)
@@ -14,6 +14,10 @@ using FirebirdSql.Data.FirebirdClient;
 //   --backup-dati <f>  file del backup di CardDat.Dati (default dati_backup_<data>.csv), scritto prima di ogni modifica
 //   --senza-contatori  non aggiunge i contatori mancanti alle card (vedi sotto)
 //   --report-contatori <file>  elenco dei contatori aggiunti (default contatori.csv)
+//   --report-anagrafiche <file>  clienti doppi nello stesso esercente (default doppioni_anagrafiche.csv)
+// passi bloccati dai dati (clienti doppi per UQ_ANAGDAT_ESE_*, circuiti non in EserCircDat per le chiavi v390): il
+// migrator non corregge nulla, salta solo quel passo, lo segnala e lascia VERDB alla versione precedente; sistemati
+// i dati si rilancia con --apply
 // contatori: dopo la conversione (e anche su un database gia' convertito) aggiunge a tutte le card con un dettaglio
 // i contatori che il dettaglio chiede e che mancano, per ogni esercente e per ogni circuito che ha gia' contatori
 // sulla card, con le regole di /SistemaContatoriCard di wsCard; non toglie niente
@@ -67,13 +71,27 @@ var daFare = new List<PassoSchema>();
 bool datiPresente;
 using (var tx = TxLettura())
 {
+    var prerequisiti = Schema.Prerequisiti(cn, tx);
+    if (prerequisiti.Count > 0)
+    {
+        Console.WriteLine("ERRORE: database precedente alla v280, mancano: " + string.Join(", ", prerequisiti));
+        Console.WriteLine("Applica prima i blocchi piu' vecchi di dba/aggiornamento.sql. Nulla e' stato scritto.");
+        return 1;
+    }
     foreach (var p in passi)
     {
         bool ok = p.Presente(cn, tx);
-        Console.WriteLine($"  [{(ok ? "presente" : "MANCA   ")}] {p.Nome}");
-        if (!ok) daFare.Add(p);
+        string blocco = ok ? null : p.Blocco?.Invoke(cn, tx);
+        Console.WriteLine($"  [{(ok ? "presente" : blocco != null ? "BLOCCATO" : "MANCA   ")}] {p.Nome}");
+        if (ok) continue;
+        if (blocco != null) { Console.WriteLine($"             {blocco}"); continue; }
+        // i comandi ricavati dal database si mostrano: dal log si sa quale vincolo e' stato tolto
+        foreach (var comando in p.Comandi?.Invoke(cn, tx) ?? Array.Empty<string>()) Console.WriteLine($"             {comando}");
+        daFare.Add(p);
     }
     datiPresente = Schema.Colonna(cn, tx, "CARDDAT", "DATI");
+    foreach (var avviso in Schema.Avvisi(cn, tx)) Console.WriteLine("  AVVISO: " + avviso);
+    ScriviDoppioni(tx);
 }
 
 if (!datiPresente)
@@ -83,6 +101,7 @@ if (!datiPresente)
     if (!apply || daFare.Count == 0)
     {
         if (apply) AllineaVersione();
+        StampaBloccati();
         return soloSchemaRichiesto || PassoContatori() ? 0 : 1;
     }
     soloSchema = true;
@@ -111,7 +130,7 @@ else
     {
         // rivaluto tutti i passi subito prima: uno precedente puo' averlo reso inutile, oppure necessario (tabella appena creata)
         bool ancoraDaFare;
-        using (var tx = TxLettura()) ancoraDaFare = !p.Presente(cn, tx);
+        using (var tx = TxLettura()) ancoraDaFare = !p.Presente(cn, tx) && p.Blocco?.Invoke(cn, tx) == null;
         if (!ancoraDaFare) continue;
         try
         {
@@ -120,6 +139,15 @@ else
         }
         catch (Exception ex)
         {
+            // un dato scritto nel frattempo (es. un doppione inserito da wsCard) blocca solo questo passo
+            string blocco;
+            using (var tx = TxLettura()) blocco = p.Blocco?.Invoke(cn, tx);
+            if (blocco != null)
+            {
+                Console.WriteLine($"  saltato: {p.Nome}: {blocco}");
+                using (var tx = TxLettura()) ScriviDoppioni(tx);
+                continue;
+            }
             Console.WriteLine($"ERRORE sul passo '{p.Nome}': {ex.Message}");
             Console.WriteLine("Se l'errore parla di oggetto in uso, ferma wsCard e cashwork e rilancia: i passi gia' fatti vengono saltati.");
             return 1;
@@ -127,7 +155,7 @@ else
     }
     using (var tx = TxLettura())
     {
-        var mancanti = passi.Where(p => !p.Presente(cn, tx)).Select(p => p.Nome).ToList();
+        var mancanti = passi.Where(p => !p.Presente(cn, tx) && p.Blocco?.Invoke(cn, tx) == null).Select(p => p.Nome).ToList();
         if (mancanti.Count > 0)
         {
             Console.WriteLine("ERRORE: dopo l'esecuzione mancano ancora: " + string.Join(", ", mancanti));
@@ -137,6 +165,7 @@ else
     Console.WriteLine("Schema aggiornato e verificato.");
     AllineaVersione();
 }
+if (apply) StampaBloccati();
 
 if (apply && soloSchema)
 {
@@ -255,6 +284,7 @@ if (!apply)
 {
     txDati.Rollback();
     PassoContatori();
+    StampaBloccati();
     Console.WriteLine();
     Console.WriteLine("Prova terminata, nulla e' stato scritto.");
     return 0;
@@ -381,6 +411,7 @@ Console.WriteLine();
 Console.WriteLine($"Backup di CardDat.Dati: {Path.GetFullPath(backupPath)}");
 Console.WriteLine("Prossimi passi: rilascia il nuovo wsCard; rilancia questo programma con --apply per le card create nel frattempo");
 Console.WriteLine("dal wsCard vecchio; solo dopo esegui dba/rimuoviDatiCard.sql.");
+StampaBloccati();
 return 0;
 #endregion Riepilogo
 
@@ -449,13 +480,51 @@ bool PassoContatori()
     return true;
 }
 
-// VERDB a 380 solo con lo schema completo e senza i predefiniti per esercente della v360-v370 (da unificare con la v380 di aggiornamento.sql)
+// passi saltati per via dei dati: ripetuti in coda perche' non si perdano nel log
+void StampaBloccati()
+{
+    using var tx = TxLettura();
+    var bloccati = passi.Where(p => !p.Presente(cn, tx))
+        .Select(p => (p.Nome, Motivo: p.Blocco?.Invoke(cn, tx))).Where(p => p.Motivo != null).ToList();
+    if (bloccati.Count == 0) return;
+    Console.WriteLine();
+    Console.WriteLine($"ATTENZIONE: {bloccati.Count} passi di schema NON eseguibili con i dati attuali:");
+    foreach (var (nome, motivo) in bloccati) Console.WriteLine($"  {nome}: {motivo}");
+    Console.WriteLine("Il migrator non modifica quei dati: sistemali a mano e rilancia con --apply.");
+}
+
+// elenco dei clienti doppi con le loro card attive, per decidere a mano quale tenere
+void ScriviDoppioni(FbTransaction tx)
+{
+    var doppioni = Schema.DoppioniAnagrafica(cn, tx);
+    if (doppioni.Count == 0) return;
+    string Q(string v) => "\"" + v.Replace("\"", "\"\"") + "\"";
+    var righe = new StringBuilder("Campo;IdEse;Valore;IdAna;Nome;Cognome;CardAttive;Codici\n");
+    foreach (var d in doppioni)
+    {
+        var codici = new List<string>();
+        using (var cmd = new FbCommand("SELECT Codice FROM CardDat WHERE IdAna = @IdAna AND Cancellata = 0 ORDER BY IdCard", cn, tx))
+        {
+            cmd.Parameters.AddWithValue("@IdAna", d.IdAna);
+            using var dr = cmd.ExecuteReader();
+            while (dr.Read()) codici.Add(dr.GetString(0));
+        }
+        righe.AppendLine($"{d.Campo};{d.IdEse};{Q(d.Valore)};{d.IdAna};{Q(d.Nome)};{Q(d.Cognome)};{codici.Count};{Q(string.Join(" ", codici))}");
+    }
+    string percorso = Arg("--report-anagrafiche") ?? "doppioni_anagrafiche.csv";
+    File.WriteAllText(percorso, righe.ToString(), new UTF8Encoding(true));
+    Console.WriteLine($"  Clienti doppi nello stesso esercente: {doppioni.Count} anagrafiche, elenco in {percorso}");
+}
+
+// VERDB fino a 400 solo con lo schema completo (un passo saltato la lascia alla versione precedente) e senza i
+// predefiniti per esercente della v360-v370 (da unificare con la v380 di aggiornamento.sql)
 void AllineaVersione()
 {
-    int versione, vecchiPredefiniti = 0;
+    int versione, obiettivo, vecchiPredefiniti = 0;
     using (var tx = TxLettura())
     {
         versione = Schema.Versione(cn, tx);
+        obiettivo = passi.Where(p => !p.Presente(cn, tx)).Select(p => p.VersioneSeBloccato).Append(Schema.VersioneDb).Min();
         if (Schema.Colonna(cn, tx, "CARDDETTAGLIO", "ISPREDEFINITO"))
         {
             using var cmd = new FbCommand("SELECT COUNT(*) FROM CardDettaglio WHERE IsProfilo = '1' AND IsPredefinito = '1' AND IdEse IS NOT NULL", cn, tx);
@@ -463,14 +532,14 @@ void AllineaVersione()
         }
     }
     if (versione == 0) { Console.WriteLine("VERDB non presente: versione non aggiornata."); return; }
-    if (versione >= Schema.VersioneDb) return;
+    if (versione >= obiettivo) return;
     if (vecchiPredefiniti > 0)
     {
         Console.WriteLine($"VERDB resta {versione}: ci sono {vecchiPredefiniti} profili predefiniti per esercente, esegui il passo v380 di dba/aggiornamento.sql.");
         return;
     }
-    Schema.ImpostaVersione(cn);
-    Console.WriteLine($"VERDB portato da {versione} a {Schema.VersioneDb}.");
+    Schema.ImpostaVersione(cn, obiettivo);
+    Console.WriteLine($"VERDB portato da {versione} a {obiettivo}.");
 }
 
 void ScriviBackup(string percorso)
