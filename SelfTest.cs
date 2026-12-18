@@ -72,6 +72,17 @@
         try { CardXml.Converti("non e xml"); Verifica(false, "xml non valido scartato"); }
         catch (ErroreXml) { Verifica(true, "xml non valido scartato"); }
 
+        UnisciDoppioni.Membro M(int id, string v, int card) => new(id, v, "n", "c", card);
+        Verifica(UnisciDoppioni.Scegli(new[] { M(1086, "lrsgrl74s02c424o", 3), M(1986, "LRSGRL74S02C424O", 0) }).Tenuta.IdAna == 1986,
+            "doppioni: tiene quella in maiuscolo anche con meno card");
+        Verifica(UnisciDoppioni.Scegli(new[] { M(1840, "mrrnlg76d13f205x", 1), M(2531, "MRRNLG76d13f205x", 2) }).Tenuta.IdAna == 2531,
+            "doppioni: nessuna in maiuscolo, tiene quella con piu' card");
+        Verifica(UnisciDoppioni.Scegli(new[] { M(10, "ABC", 1), M(20, "ABC", 1), M(5, "abc", 9) }).Tenuta.IdAna == 20,
+            "doppioni: piu' in maiuscolo con le stesse card, tiene la piu' recente");
+
+        Verifica(UnisciDoppioni.ValoreValido("CODFISCALE", "mrrnlg76d13f205x") && UnisciDoppioni.ValoreValido("CODFISCALE", "01234567890") &&
+            !UnisciDoppioni.ValoreValido("CODFISCALE", "ND") && !UnisciDoppioni.ValoreValido("CODFISCALE", "M"), "doppioni: codici fiscali segnaposto non uniti");
+
         Console.WriteLine(errori == 0 ? "Tutti i test passati" : $"{errori} test falliti");
         return errori == 0 ? 0 : 1;
     }

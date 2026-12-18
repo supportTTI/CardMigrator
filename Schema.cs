@@ -370,6 +370,14 @@ static class Schema
                 VersioneSeBloccato = 380
             });
         }
+        // attivazione dell'esercente: aggiunta solo se manca, nullable, nessun valore riempito
+        passi.Add(new PassoSchema
+        {
+            Nome = "colonna ESERDAT.ATTIVAZIONE",
+            Presente = (cn, tx) => Schema.Colonna(cn, tx, "ESERDAT", "ATTIVAZIONE"),
+            Ddl = new[] { "ALTER TABLE ESERDAT ADD ATTIVAZIONE VARCHAR(10)" }
+        });
+
         passi.Add(new PassoSchema
         {
             Nome = "indice IDX_CARDDAT_ESE_CIR_COD",

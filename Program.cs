@@ -15,8 +15,12 @@ using FirebirdSql.Data.FirebirdClient;
 //   --senza-contatori  non aggiunge i contatori mancanti alle card (vedi sotto)
 //   --report-contatori <file>  elenco dei contatori aggiunti (default contatori.csv)
 //   --report-anagrafiche <file>  clienti doppi nello stesso esercente (default doppioni_anagrafiche.csv)
+//   --unisci-doppioni  prima dello schema unisce i clienti doppi (stesso CODFISCALE/PIVA nello stesso esercente): tiene
+//                      quello col valore in maiuscolo, gli sposta card e ogni riga con il suo IDANA, completa i suoi campi
+//                      vuoti e segna l'altro come cancellato; senza --apply mostra solo cosa farebbe
+//   --report-uniti <file>  elenco dei clienti uniti, con le righe spostate (default doppioni_uniti_<data>.csv)
 // passi bloccati dai dati (clienti doppi per UQ_ANAGDAT_ESE_*, circuiti non in EserCircDat per le chiavi v390): il
-// migrator non corregge nulla, salta solo quel passo, lo segnala e lascia VERDB alla versione precedente; sistemati
+// migrator non corregge nulla (tranne i clienti doppi con --unisci-doppioni), salta solo quel passo, lo segnala e lascia VERDB alla versione precedente; sistemati
 // i dati si rilancia con --apply
 // contatori: dopo la conversione (e anche su un database gia' convertito) aggiunge a tutte le card con un dettaglio
 // i contatori che il dettaglio chiede e che mancano, per ogni esercente e per ogni circuito che ha gia' contatori
@@ -62,6 +66,42 @@ FbTransaction TxScrittura(params string[] tabelleProtette) => cn.BeginTransactio
     WaitTimeout = TimeSpan.FromSeconds(30),
     LockTables = tabelleProtette.ToDictionary(t => t, _ => FbTransactionBehavior.LockWrite | FbTransactionBehavior.Protected)
 });
+
+#region Doppioni
+if (Has("--unisci-doppioni"))
+{
+    string logUniti = Arg("--report-uniti") ?? $"doppioni_uniti_{DateTime.Now:yyyyMMdd_HHmmss}.csv";
+    if (!apply)
+    {
+        using var tx = TxLettura();
+        UnisciDoppioni.Esegui(cn, tx, false, logUniti);
+    }
+    else
+    {
+        FbTransaction txAperta;
+        try { txAperta = TxScrittura("ANAGDAT"); }
+        catch (FbException ex)
+        {
+            Console.WriteLine("ERRORE: non riesco a riservare ANAGDAT: " + ex.Message);
+            Console.WriteLine("Un'altra transazione ci sta scrivendo: ferma wsCard e cashwork (o chiudi le transazioni aperte nei client SQL) e rilancia.");
+            return 1;
+        }
+        // tutto in una transazione: o vengono uniti tutti i doppioni o nessuno
+        using var tx = txAperta;
+        try
+        {
+            UnisciDoppioni.Esegui(cn, tx, true, logUniti);
+            tx.Commit();
+        }
+        catch (Exception ex)
+        {
+            tx.Rollback();
+            Console.WriteLine("ERRORE nell'unione dei clienti doppi, nessuna anagrafica e' stata modificata: " + ex.Message);
+            return 1;
+        }
+    }
+}
+#endregion Doppioni
 
 #region Schema
 Console.WriteLine();
@@ -490,7 +530,8 @@ void StampaBloccati()
     Console.WriteLine();
     Console.WriteLine($"ATTENZIONE: {bloccati.Count} passi di schema NON eseguibili con i dati attuali:");
     foreach (var (nome, motivo) in bloccati) Console.WriteLine($"  {nome}: {motivo}");
-    Console.WriteLine("Il migrator non modifica quei dati: sistemali a mano e rilancia con --apply.");
+    Console.WriteLine("Il migrator non modifica quei dati: sistemali a mano e rilancia con --apply" +
+        (bloccati.Any(b => b.Nome.Contains("UQ_ANAGDAT_ESE_")) ? " (i clienti doppi li unisce --unisci-doppioni)." : "."));
 }
 
 // elenco dei clienti doppi con le loro card attive, per decidere a mano quale tenere
